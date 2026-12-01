@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: false
   project:
     name: goenzero.aircon-esphome
-    version: "1.0.0"
+    version: "1.0.1"
 
 esp32:
   board: esp32-c6-devkitm-1
@@ -74,6 +74,26 @@ climate:
     uart_id: HP_UART
     update_interval: 3500ms
     debounce_delay: 100ms
+    # Keep the Chinese fan select and the dry strength text in step with the unit.
+    on_state:
+      - lambda: |-
+          static int last = -1;
+          if (!id(hp).fan_mode.has_value()) return;
+          int i = -1;
+          switch (*id(hp).fan_mode) {
+            case climate::CLIMATE_FAN_AUTO: i = 0; break;
+            case climate::CLIMATE_FAN_QUIET: i = 1; break;
+            case climate::CLIMATE_FAN_LOW: i = 2; break;
+            case climate::CLIMATE_FAN_MEDIUM: i = 3; break;
+            case climate::CLIMATE_FAN_MIDDLE: i = 4; break;
+            case climate::CLIMATE_FAN_HIGH: i = 5; break;
+            default: break;
+          }
+          if (i >= 0 && i != last) {
+            last = i;
+            id(fan_speed).publish_state(i);
+          }
+      - script.execute: update_dry_strength
     visual:
       min_temperature: 16
       max_temperature: 31
@@ -95,11 +115,6 @@ climate:
         then:
           - lambda: 'id(vertical_vane).publish_state(i);'
 
-    compressor_frequency_sensor:
-      name: Compressor Frequency
-      report_when_idle: false
-    outside_air_temperature_sensor:
-      name: Outdoor Temperature
     input_power_sensor:
       name: Input Power
     kwh_sensor:
@@ -108,10 +123,16 @@ climate:
       name: Runtime
     hp_uptime_connection_sensor:
       name: Connection Uptime
+    # In dry mode this is the remote's strength: 弱 60 %, 标准 50 %, 强 40 %. In heat and cool it
+    # is a fixed value with no meaning (40 and 70).
     target_humidity_sensor:
+      id: target_humidity
       name: Target Humidity
+      on_value:
+        then:
+          - script.execute: update_dry_strength
 
-    # Stage, Sub Mode and Auto Sub Mode are published by the component only when the raw value
+    # Stage and Sub Mode are published by the component only when the raw value
     # changes, so a plain map is enough.
     stage_sensor:
       name: Stage
@@ -135,18 +156,6 @@ climate:
             - PREHEAT -> 预热
             - STANDBY -> 待机
             - OFF -> 已关机
-    auto_sub_mode_sensor:
-      name: Auto Sub Mode
-      entity_category: diagnostic
-      filters:
-        - map:
-            - AUTO_OFF -> 自动关闭
-            - AUTO_COOL -> 自动制冷
-            - AUTO_HEAT -> 自动制热
-            - AUTO_LEADER -> 自动子状态 0x03
-            - AUTO_INACTIVE -> 未选自动模式
-            - AUTO_IDLE -> 自动待机
-            - AUTO_ACTIVE -> 自动模式已启动过压缩机
     error_code_sensor:
       name: Error Code
       filters:
@@ -164,16 +173,37 @@ climate:
               return std::string(buf);
             }
             return x;
-    functions_sensor:
-      name: Functions
-      entity_category: diagnostic
-      filters:
-        - map:
-            - "Operation pending, please wait. -> 正在读取，请稍候"
-    functions_get_button:
-      name: Read Functions
 
 select:
+  # The remote shows 自动 and three bars (弱 / 中 / 强): AUTO and fan 1 / 2 / 3 on CN105, which
+  # Home Assistant calls auto / low / medium / middle. The unit also takes QUIET and 4 (HA quiet /
+  # high) from CN105 and reports them back, though the remote cannot select them; they are named
+  # after the protocol (静音, 最强).
+  - platform: template
+    id: fan_speed
+    name: Fan Speed
+    icon: mdi:fan
+    options:
+      - "自动"
+      - "静音"
+      - "弱"
+      - "中"
+      - "强"
+      - "最强"
+    lambda: 'return {};'
+    update_interval: never
+    set_action:
+      - lambda: |-
+          static const climate::ClimateFanMode modes[] = {
+              climate::CLIMATE_FAN_AUTO,   climate::CLIMATE_FAN_QUIET,  climate::CLIMATE_FAN_LOW,
+              climate::CLIMATE_FAN_MEDIUM, climate::CLIMATE_FAN_MIDDLE, climate::CLIMATE_FAN_HIGH};
+          auto index = id(fan_speed).index_of(x.c_str(), x.size());
+          if (index.has_value()) {
+            auto call = id(hp).make_call();
+            call.set_fan_mode(modes[*index]);
+            call.perform();
+          }
+
   - platform: template
     id: vertical_vane
     name: Vertical Vane
@@ -224,6 +254,30 @@ text_sensor:
   - platform: version
     name: ESPHome Version
     hide_timestamp: true
+  # Dry strength as the remote names it; "—" when the unit is not drying.
+  - platform: template
+    id: dry_strength
+    name: Dry Strength
+    icon: mdi:water-percent
+    update_interval: never
+
+script:
+  - id: update_dry_strength
+    then:
+      - lambda: |-
+          static std::string last;
+          std::string s = "—";
+          if (id(hp).mode == climate::CLIMATE_MODE_DRY) {
+            const float h = id(target_humidity).state;
+            if (h == 60.0f) s = "弱";
+            else if (h == 50.0f) s = "标准";
+            else if (h == 40.0f) s = "强";
+            else if (!std::isnan(h)) s = str_sprintf("%.0f%%", h);
+          }
+          if (s != last) {
+            last = s;
+            id(dry_strength).publish_state(s);
+          }
 
 # Status LED: off normally, red while the CN105 link is down.
 power_supply:
